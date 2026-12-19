@@ -10,7 +10,7 @@
 // Messages out: { type: 'frame', f } | { type: 'info', info } | { type: 'error', message }
 
 import { CONFIG } from './config.js';
-import { analysisSize, createFrameAnalyzer, analyzeCapturedFrames } from './outcome.js';
+import { analysisSize, createFrameAnalyzer, analyzeCapturedFrames, selectCaptureStills } from './outcome.js';
 
 const C = CONFIG.OUTCOME;
 const analyzer = createFrameAnalyzer(C);
@@ -50,7 +50,8 @@ function handle(frame) {
     const result = analyzeCapturedFrames(c.frames, c.w, c.h, c.roi, c.player, C);
     result.stats.processMs = performance.now() - started;
     analyzer.reset();
-    postMessage({ type: 'captureResult', frames: result.frames, stats: result.stats });
+    const stills = selectCaptureStills(c.frames, 5).map((still) => ({ index: still.index, label: still.label, t: still.t, luma: still.luma }));
+    postMessage({ type: 'captureResult', shotId: c.shotId, width: c.w, height: c.h, stills, frames: result.frames, stats: result.stats });
   }
   const f = analyzer.run(px, z.w, z.h, roi, player, frameT);
   const ms = performance.now() - t0;
@@ -94,7 +95,7 @@ self.onmessage = (e) => {
   } else if (m.type === 'player') {
     player = m.player;
   } else if (m.type === 'capture') {
-    capture = { startT: m.startT, endT: m.endT, frames: [], w: 0, h: 0, roi: roi ? { ...roi } : null, player: player ? { ...player } : null };
+    capture = { startT: m.startT, endT: m.endT, shotId: m.shotId ?? null, frames: [], w: 0, h: 0, roi: roi ? { ...roi } : null, player: player ? { ...player } : null };
   } else if (m.type === 'reset') {
     capture = null;
     analyzer.reset();

@@ -95,11 +95,30 @@ export function createOutcomeDebug(root, {
     return new Blob([...local, ...central, end], { type: 'application/zip' });
   }
 
-  function downloadReport() {
+  async function grayStillToJpeg(still) {
+    const canvas = document.createElement('canvas');
+    canvas.width = still.width;
+    canvas.height = still.height;
+    const ctx = canvas.getContext('2d');
+    const image = ctx.createImageData(still.width, still.height);
+    for (let i = 0, j = 0; i < still.luma.length; i += 1, j += 4) {
+      const v = still.luma[i];
+      image.data[j] = v; image.data[j + 1] = v; image.data[j + 2] = v; image.data[j + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+    if (!blob) throw new Error('Could not encode captured still image');
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  async function downloadReport() {
+    reportBtn.disabled = true;
+    reportBtn.textContent = 'Preparing report...';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const diagnostics = getDiagnostics() || {};
     const oi = outcome.getInfo();
     const replays = outcome.getReplays();
+    const stillShots = outcome.getStills ? outcome.getStills() : [];
     const verdicts = oi.judge.log || [];
     const chainsNow = chains.getInfo();
     const swing = diagnostics.swing || { samples: [], events: [] };
@@ -113,6 +132,7 @@ export function createOutcomeDebug(root, {
       audio: chainsNow,
       replayCount: replays.length,
       replays,
+      retainedStillShots: stillShots.map((shot) => ({ shotId: shot.shotId, savedAt: new Date(shot.savedAt).toISOString(), width: shot.width, height: shot.height, stillCount: shot.stills.length })),
       frameDataNote: 'Pre-throw analyzed frames plus the 1.5-second post-release corridor burst, captured as grayscale pixels and analyzed after capture. Replay processing metadata includes captured frame count, capture duration, processing duration, and processing rate.',
     };
     const swingText = (swing.events || []).map((e) => JSON.stringify(e)).join('\n') || 'no swing events';
@@ -128,6 +148,8 @@ export function createOutcomeDebug(root, {
       `Completed replay throws: ${replays.length}`,
       `Verdicts: ${verdicts.length}`,
       `Captured analyzed frames: ${frames.length}`,
+      `Retained still shots: ${stillShots.length} (up to 3; 5 grayscale stills per shot)`,
+      `Still images included: ${stillShots.reduce((n, shot) => n + shot.stills.length, 0)}`,
       `Swing events: ${(swing.events || []).length}`,
       `Pose stats: ${JSON.stringify(diagnostics.pose || {})}`,
       `Camera stats: ${JSON.stringify(diagnostics.camera || {})}`,
@@ -137,14 +159,22 @@ export function createOutcomeDebug(root, {
       'Frame coverage: each replay includes the retained analyzed frames from 2 seconds before release through the evaluation horizon (currently 4.5 seconds after release).',
       'The JSON contains full per-throw replay objects, frame/blob data, release snapshots, verdict evidence, config, and current diagnostics.',
     ].join('\n');
-    const zip = makeZip([
+    const zipFiles = [
       { name: 'report.json', data: JSON.stringify(report, null, 2) },
       { name: 'session-summary.txt', data: summary },
       { name: 'swing-log.jsonl', data: swingText },
       { name: 'verdict-log.jsonl', data: verdictText },
       { name: 'frame-data.csv', data: frameCsv },
       { name: 'chain-audio-log.json', data: JSON.stringify(chainsNow, null, 2) },
-    ]);
+      { name: 'stills/README.txt', data: 'Captured grayscale corridor stills from the last three completed throws. Each shot includes five evenly spaced frames across its 1.5-second capture. Filenames include throw ID and capture-frame order.' },
+    ];
+    for (const shot of stillShots) {
+      for (const still of shot.stills) {
+        const jpg = await grayStillToJpeg(still);
+        zipFiles.push({ name: `stills/throw-${shot.shotId ?? 'unknown'}/${still.label}.jpg`, data: jpg });
+      }
+    }
+    const zip = makeZip(zipFiles);
     const url = URL.createObjectURL(zip);
     const a = document.createElement('a');
     a.href = url;
@@ -153,10 +183,11 @@ export function createOutcomeDebug(root, {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
+    reportBtn.disabled = false;
     reportBtn.textContent = 'Report downloaded';
     setTimeout(() => { reportBtn.textContent = 'Download report'; }, 1800);
   }
-  const reportBtn = button('Download report', downloadReport);
+  const reportBtn = button('Download report', () => { downloadReport().catch((err) => { console.error('report export failed:', err); reportBtn.disabled = false; reportBtn.textContent = 'Report failed'; setTimeout(() => { reportBtn.textContent = 'Download report'; }, 2200); }); });
 
   // ---- Clip recorder ------------------------------------------------------------------------
   let rec = null;

@@ -731,6 +731,20 @@ export function detectBlobs(luma, prev, bg, w, h, cfg = CONFIG.OUTCOME, playerPx
  * This deliberately separates capture from pixel analysis: the camera/worker can collect frames
  * at source cadence, then spend CPU on temporal differencing without competing with pose inference.
  */
+export function selectCaptureStills(captured, count = 5) {
+  if (!captured || !captured.length) return [];
+  const n = Math.min(count, captured.length);
+  const indexes = [];
+  for (let i = 0; i < n; i += 1) {
+    const index = n === 1 ? 0 : Math.round(i * (captured.length - 1) / (n - 1));
+    if (!indexes.length || indexes[indexes.length - 1] !== index) indexes.push(index);
+  }
+  return indexes.map((index, i) => ({
+    index, label: `frame-${String(i + 1).padStart(2, '0')}`,
+    t: captured[index].t, luma: captured[index].luma,
+  }));
+}
+
 export function analyzeCapturedFrames(captured, w, h, roi, player, cfg = CONFIG.OUTCOME) {
   const started = performance.now();
   if (!captured || captured.length < 2 || !w || !h || !roi) {
@@ -903,6 +917,7 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
   let msAvg = 0; let fps = 0; let fpsN = 0; let fpsT = 0; let total = 0; let lastFg = 0; let cw = 0; let ch = 0;
   let capture = null;
   let captureStats = null;
+  let recentStills = [];
 
   function reset() {
     analyzer.reset();
@@ -932,11 +947,21 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     return luma;
   }
 
+  function rememberStills(shotId, captured, w, h) {
+    const stills = selectCaptureStills(captured, 5).map((still) => ({
+      index: still.index, label: still.label, t: still.t, width: w, height: h,
+      luma: new Uint8Array(still.luma),
+    }));
+    recentStills.push({ shotId, savedAt: Date.now(), width: w, height: h, stills });
+    if (recentStills.length > 3) recentStills.shift();
+  }
+
   function finishLocalCapture() {
     if (!capture) return;
     const c = capture; capture = null;
     const result = analyzeCapturedFrames(c.frames, c.w, c.h, c.roi, c.player, C);
     captureStats = result.stats;
+    rememberStills(c.shotId, c.frames, c.w, c.h);
     for (const f of result.frames) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
     analyzer.reset();
   }
@@ -990,6 +1015,10 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
         if (m.type === 'frame') { total += 1; lastFg = m.f.fgOut; if (onFrame) onFrame(m.f); }
         else if (m.type === 'captureResult') {
           captureStats = m.stats;
+          if (m.stills?.length) {
+            recentStills.push({ shotId: m.shotId, savedAt: Date.now(), width: m.width, height: m.height, stills: m.stills });
+            if (recentStills.length > 3) recentStills.shift();
+          }
           for (const f of m.frames || []) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
         } else if (m.type === 'info') workerInfo = m.info;
         else if (m.type === 'error') { console.warn('disc worker:', m.message); fallBack(); }
@@ -1028,15 +1057,20 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     setRoi,
     setPlayer,
     reset,
-    captureAfterRelease(startT, durationMs = 1500) {
+    captureAfterRelease(startT, durationMs = 1500, shotId = null) {
       if (!roi) return;
       captureStats = null;
-      if (worker) worker.postMessage({ type: 'capture', startT, endT: startT + durationMs });
+      if (worker) worker.postMessage({ type: 'capture', startT, endT: startT + durationMs, shotId });
       else {
         const z = video && video.videoWidth ? analysisSize(video.videoWidth, video.videoHeight, roi, C) : null;
-        if (z) capture = { startT, endT: startT + durationMs, frames: [], w: z.w, h: z.h, roi: { ...roi }, player: player ? { ...player } : null };
+        if (z) capture = { startT, endT: startT + durationMs, shotId, frames: [], w: z.w, h: z.h, roi: { ...roi }, player: player ? { ...player } : null };
       }
     },
+    clearStills() { recentStills = []; },
+    getStills: () => recentStills.map((shot) => ({
+      shotId: shot.shotId, savedAt: shot.savedAt, width: shot.width, height: shot.height,
+      stills: shot.stills.map((still) => ({ ...still, luma: new Uint8Array(still.luma) })),
+    })),
     getInfo: () => (mode === 'worker'
       ? {
         running, mode, roi: roi ? { ...roi } : null, w: workerInfo.w, h: workerInfo.h, ms: workerInfo.ms, fps: workerInfo.fps, frames: total, fgOut: lastFg, capture: captureStats,
@@ -1681,6 +1715,7 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
   let gate = 'idle';
   let lastRound = null;
   let lastFrame = null;
+  let savedStills = [];
   let timer = 0;
   let seq = 0;
   let snapCanvas = null;
@@ -1700,6 +1735,10 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
 
   return {
     getReplays: () => judge.getReplays(),
+    getStills: () => {
+      const active = watcher.getStills ? watcher.getStills() : [];
+      return [...savedStills, ...active].sort((a, b) => a.savedAt - b.savedAt).slice(-3);
+    },
     /** track: the camera's video track, so the frames can be analysed in a worker. */
     start(track = null) {
       watcher.stop();
@@ -1709,6 +1748,9 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
       timer = setInterval(() => judge.step(performance.now()), 100);
     },
     stop() {
+      if (watcher.getStills) {
+        savedStills = [...savedStills, ...watcher.getStills()].sort((a, b) => a.savedAt - b.savedAt).slice(-3);
+      }
       watcher.stop();
       watcher = idleWatcher;
       clearInterval(timer);
@@ -1716,6 +1758,8 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
     },
     reset() {
       judge.reset();
+      savedStills = [];
+      if (watcher.clearStills) watcher.clearStills();
       watcher.reset();
       scene = null;
       gate = 'idle';
@@ -1754,7 +1798,7 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
       };
       const releasedAt = performance.now();
       judge.release(t, releasedAt);
-      watcher.captureAfterRelease(t.t, C.CAPTURE_MS || 1500);
+      watcher.captureAfterRelease(t.t, C.CAPTURE_MS || 1500, t.id);
     },
     chain(ev) { judge.addChain(ev, performance.now()); },
     flush() { judge.flush(performance.now()); },
