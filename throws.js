@@ -55,7 +55,7 @@ function velocity(buf, t) {
 }
 
 export function createThrowDetector({ onThrow } = {}) {
-  let arms; let hipBuf; let trace; let events; let detected;
+  let arms; let hipBuf; let trace; let events; let candidates; let detected;
   let roundNumber; let lastThrowT; let wasActive; let liveInfo;
 
   const newArm = () => ({
@@ -72,6 +72,7 @@ export function createThrowDetector({ onThrow } = {}) {
     clearMotion();
     trace = [];
     events = [];
+    candidates = [];
     detected = 0;
     roundNumber = null;
     lastThrowT = -Infinity;
@@ -200,6 +201,8 @@ export function createThrowDetector({ onThrow } = {}) {
         return;
       }
       if (vf >= C.SPEED_START) {
+        candidates.push({ t: now, arm: name, speed: vf, ext: s.ext, roundNumber, detectedAt: Date.now() });
+        if (candidates.length > 300) candidates.shift();
         arm.swing = {
           t0: vel.ref.t, lastT: now, peakV: vf, peakT: now, maxExt: s.ext,
           peakX: s.X, peakY: s.Y, peakPt: { xn: p.x, yn: p.y }, gate: { ...body.gate, rise: s.rise },
@@ -303,6 +306,6 @@ export function createThrowDetector({ onThrow } = {}) {
     /** { detected, live, recent[] } for the debug read-out. */
     getInfo: () => ({ detected, live: liveInfo, recent: events.slice(-C.LOG_N) }),
     /** { samples[{ t, v:{L,R}, e:{L,R} }], events[] } for the debug motion trace. */
-    getTrace: () => ({ samples: trace, events }),
+    getTrace: () => ({ samples: trace, events, candidates }),
   };
 }

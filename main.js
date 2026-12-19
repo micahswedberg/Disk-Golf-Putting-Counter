@@ -26,6 +26,13 @@ let seenFlashId = 0;
 let debugPanel = null;
 let processingOverlay = null;
 let throwAwaitingVerdict = false;
+let shotSequence = 0;
+let activeShotId = null;
+const appLifecycle = [];
+function logLifecycle(type, shotId, detail = {}) {
+  appLifecycle.push({ type, shotId: shotId ?? null, t: performance.now(), wallTime: Date.now(), ...detail });
+  if (appLifecycle.length > 500) appLifecycle.shift();
+}
 
 // Full-screen status for the single automatic throw awaiting its verdict.
 function setProcessing(active) {
@@ -87,35 +94,51 @@ const throwTools = {
 
 const detector = createThrowDetector({
   onThrow(t) {
+    const attemptedShotId = `shot-${++shotSequence}`;
+    logLifecycle('accepted_throw_callback_invoked', attemptedShotId, { releaseT: t.t, distanceFt: t.distanceFt });
     // A second release before the first verdict is unexpected: never queue overlapping throws.
     if (throwAwaitingVerdict) {
+      logLifecycle('unexpected_second_throw', attemptedShotId, { activeShotId: activeShotId || null });
       console.warn('Unexpected throw detected while another throw is awaiting a verdict; ignoring the new throw.', t);
       return;
     }
-    // Give the independent disc worker an uncontended 1.5 s window to follow the flight.
-    // The last player box remains frozen in the worker while pose inference is paused.
-    pose.pauseFor(1500, () => detector.clearMotion());
     if (OUTCOMES[outcomeIdx] !== 'auto') { // debug override: score right away
       dispatch({
-        type: 'throw',
-        result: pickOutcome(),
-        distanceFt: t.distanceFt,
-        speedMph: null,
-        releaseAngleDeg: null,
-        missDirection: null,
-        now: Date.now(),
+        type: 'throw', result: pickOutcome(), distanceFt: t.distanceFt,
+        speedMph: null, releaseAngleDeg: null, missDirection: null, now: Date.now(),
       });
       return;
     }
+    logLifecycle('outcome_start_requested', attemptedShotId);
+    // Reserve the single active slot before release(): the judge can emit an immediate
+    // ignored verdict synchronously when the scene gate is invalid.
+    activeShotId = attemptedShotId;
     throwAwaitingVerdict = true;
+    let started;
+    try {
+      started = outcome.release({
+        shotId: attemptedShotId, t: t.t, release: t.release || null,
+        distanceFt: t.distanceFt, roundNumber: state.roundNumber, date: Date.now(),
+      });
+    } catch (err) {
+      if (activeShotId === attemptedShotId) activeShotId = null;
+      throwAwaitingVerdict = false;
+      logLifecycle('outcome_start_error', attemptedShotId, { reason: String(err?.message || err) });
+      console.error('Outcome start failed:', err);
+      return;
+    }
+    if (!started?.ok) {
+      if (activeShotId === attemptedShotId) activeShotId = null;
+      throwAwaitingVerdict = false;
+      logLifecycle('outcome_start_refused', attemptedShotId, { reason: started?.reason || 'unknown' });
+      return;
+    }
+    // An immediate verdict may already have cleared the active slot.
+    if (activeShotId !== attemptedShotId) return;
     setProcessing(true);
-    outcome.release({
-      t: t.t,
-      release: t.release || null,
-      distanceFt: t.distanceFt,
-      roundNumber: state.roundNumber,
-      date: Date.now(),
-    });
+    logLifecycle('processing_ui_shown', attemptedShotId);
+    // Start capture before pausing pose inference; the independent disc worker remains active.
+    pose.pauseFor(1500, () => detector.clearMotion());
   },
 });
 
@@ -146,7 +169,9 @@ function requestRoundEnd() {
 }
 
 function onVerdict(v) {
+  logLifecycle('verdict_received_by_ui', v.id, { result: v.result, reason: v.reason || null });
   throwAwaitingVerdict = false;
+  activeShotId = null;
   setProcessing(false);
   if (DEBUG) console.info('verdict', v.result, v.missDirection, v.reason, v.conf.toFixed(2), v.ev);
   dispatch({
@@ -158,6 +183,7 @@ function onVerdict(v) {
     missDirection: v.result === 'miss' ? v.missDirection : null,
     now: v.thr.date,
   });
+  logLifecycle('processing_ui_hidden', v.id);
   if (roundEndHeld && !outcome.pendingCount()) {
     clearTimeout(holdGuard);
     fireRoundEnd(v.result === 'ignored' ? 0 : CONFIG.OUTCOME.POST_FLASH_HOLD_MS);
@@ -193,7 +219,7 @@ function dispatch(ev) {
   state = next;
 
   const inSetup = state.screen === SCREEN.SETUP;
-  if (inSetup) { throwAwaitingVerdict = false; setProcessing(false); }
+  if (inSetup) { throwAwaitingVerdict = false; activeShotId = null; setProcessing(false); }
   setupRoot.hidden = !inSetup;
   debugRoot.classList.toggle('on-setup', inSetup);
   screenRoot.hidden = inSetup;
@@ -265,8 +291,6 @@ function onPoseFrame(frame) {
   const now = performance.now();
   const out = tracker.update(frame, now, state);
   syncFlags({ player: out.flags.player, stable: out.flags.stable });
-  if (out.roundEnd) requestRoundEnd();
-
   // Throw detection runs only while a round is open and LIVE / FLASH, so a swing made while
   // NOT_READY or on the blue screen is never counted.
   const snap = tracker.snapshot();
@@ -287,6 +311,8 @@ function onPoseFrame(frame) {
     heightPx: snap.heightPx,
     distLiveFt: snap.distLiveFt,
   });
+  // The release callback above must have a chance to register its pending outcome first.
+  if (out.roundEnd) requestRoundEnd();
 
   pushFeed();
   if (debugPanel && now - lastMotionAt > 100) {
@@ -361,6 +387,11 @@ async function startSession({ heightIn } = {}) {
   tracker.reset();
   detector.reset();
   outcome.reset();
+  appLifecycle.length = 0;
+  shotSequence = 0;
+  activeShotId = null;
+  throwAwaitingVerdict = false;
+  setProcessing(false);
   clearRoundEndHold();
   tracker.setHeightIn(heightIn || CONFIG.HEIGHT_DEFAULT_IN);
   tracker.setBasketX(CONFIG.BASKET_X_NORM); // forget the last session's basket: the phone may have moved
@@ -405,6 +436,11 @@ async function stopSession() {
   tracker.reset();
   detector.reset();
   outcome.reset();
+  appLifecycle.length = 0;
+  shotSequence = 0;
+  activeShotId = null;
+  throwAwaitingVerdict = false;
+  setProcessing(false);
   clearRoundEndHold();
   mark.cancel();
   resetFeedMode();
@@ -456,6 +492,7 @@ if (DEBUG) {
       pose: pose.getStats(),
       camera: cam.getCameraInfo(),
       swing: detector.getTrace(),
+      lifecycle: [...appLifecycle, ...outcome.getLifecycle()],
       throws: detector.getInfo(),
       state: {
         screen: state.screen,

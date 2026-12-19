@@ -222,6 +222,12 @@ export const CONFIG = {
     NOISE_FG_FRAC: 0.02, // more foreground than this in the corridor = the picture is too busy to judge
     FRAME_BUF_MS: 7000,
     CAPTURE_MS: 1500, // capture a short burst after release, then analyze its pixels offline
+    CAPTURE_TARGET_FPS: 30,
+    COLOR_MIN_SAT: 55, // saturation threshold; accepts many bright disc colors, not one hue
+    COLOR_MIN_VALUE: 115,
+    COLOR_MOTION_SUM: 24, // RGB absolute-difference sum against the previous captured frame
+    COLOR_MIN_AREA: 2,
+    COLOR_MAX_AREA: 120,
     // Corridor (fractions of the frame): from the thrower to past the basket, around the cage
     ROI_UP_H: 3.0, // cage heights above the cage top
     ROI_DOWN_H: 3.5, // cage heights below the cage bottom (the ground at the pole)

@@ -95,19 +95,21 @@ export function createOutcomeDebug(root, {
     return new Blob([...local, ...central, end], { type: 'application/zip' });
   }
 
-  async function grayStillToJpeg(still) {
+  async function rgbStillToJpeg(still) {
     const canvas = document.createElement('canvas');
     canvas.width = still.width;
     canvas.height = still.height;
     const ctx = canvas.getContext('2d');
     const image = ctx.createImageData(still.width, still.height);
-    for (let i = 0, j = 0; i < still.luma.length; i += 1, j += 4) {
-      const v = still.luma[i];
-      image.data[j] = v; image.data[j + 1] = v; image.data[j + 2] = v; image.data[j + 3] = 255;
+    for (let i = 0, j = 0; i < still.rgb.length; i += 3, j += 4) {
+      image.data[j] = still.rgb[i];
+      image.data[j + 1] = still.rgb[i + 1];
+      image.data[j + 2] = still.rgb[i + 2];
+      image.data[j + 3] = 255;
     }
     ctx.putImageData(image, 0, 0);
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
-    if (!blob) throw new Error('Could not encode captured still image');
+    if (!blob) throw new Error('Could not encode captured color still image');
     return new Uint8Array(await blob.arrayBuffer());
   }
 
@@ -128,33 +130,51 @@ export function createOutcomeDebug(root, {
       app: 'Disc Golf Putting Counter',
       config: CONFIG,
       diagnostics,
-      outcome: { watcher: oi.watcher, gate: oi.gate, pending: oi.judge.pending, verdicts },
+      outcome: { watcher: oi.watcher, gate: oi.gate, pending: oi.judge.pending, verdicts, lifecycle: outcome.getLifecycle ? outcome.getLifecycle() : [] },
+      lifecycle: diagnostics.lifecycle || [],
       audio: chainsNow,
       replayCount: replays.length,
       replays,
-      retainedStillShots: stillShots.map((shot) => ({ shotId: shot.shotId, savedAt: new Date(shot.savedAt).toISOString(), width: shot.width, height: shot.height, stillCount: shot.stills.length })),
-      frameDataNote: 'Pre-throw analyzed frames plus the 1.5-second post-release corridor burst, captured as grayscale pixels and analyzed after capture. Replay processing metadata includes captured frame count, capture duration, processing duration, and processing rate.',
+      retainedStillShots: stillShots.map((shot) => ({ shotId: shot.shotId, savedAt: new Date(shot.savedAt).toISOString(), width: shot.width, height: shot.height, roi: shot.roi || null, stats: shot.stats || null, stillCount: shot.stills.length, stills: shot.stills.map((still) => ({ index: still.index, label: still.label, t: still.t, width: still.width, height: still.height })) })),
+      captureSummary: {
+        acceptedSwingEvents: (swing.events || []).filter((e) => e.ok).length,
+        outcomeSessionsStarted: (oi.lifecycle || []).filter((e) => e.type === 'outcome_start_accepted').length,
+        captureSessionsCompleted: (oi.lifecycle || []).filter((e) => e.type === 'capture_completed').length,
+        postProcessingCompleted: (oi.lifecycle || []).filter((e) => e.type === 'post_processing_completed').length,
+        verdictsEmitted: verdicts.length,
+        retainedShots: (oi.watcher?.retainedCaptures || []).length,
+        retainedStillShots: stillShots.length,
+        stillImagesExported: stillShots.reduce((n, shot) => n + shot.stills.length, 0),
+      },
+      frameDataNote: 'The 1.5-second post-release corridor burst retains full-resolution luma plus half-resolution RGB for color-assisted motion candidates and color still export. Replay metadata includes capture and processing timing.',
     };
     const swingText = (swing.events || []).map((e) => JSON.stringify(e)).join('\n') || 'no swing events';
+    const candidateText = (swing.candidates || []).map((e) => JSON.stringify(e)).join('\n') || 'no swing candidates';
     const verdictText = verdicts.map((v) => JSON.stringify(v)).join('\n') || 'no verdicts';
-    const frameHeader = 'throwId,t,fgOut,dropped,warm,player,blobCount,blobsJson';
+    const frameHeader = 'throwId,t,fgOut,dropped,warm,player,blobCount,blobsJson,colorBlobCount,colorBlobsJson';
     const frameCsv = [frameHeader, ...frames.map((f) => [
       f.throwId, f.t, f.fgOut, f.dropped, f.warm,
       JSON.stringify(f.player || null), (f.blobs || []).length,
-      JSON.stringify(f.blobs || []),
+      JSON.stringify(f.blobs || []), (f.colorBlobs || []).length,
+      JSON.stringify(f.colorBlobs || []),
     ].map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
     const summary = [
       `Saved: ${report.saved}`,
       `Completed replay throws: ${replays.length}`,
       `Verdicts: ${verdicts.length}`,
       `Captured analyzed frames: ${frames.length}`,
-      `Retained still shots: ${stillShots.length} (up to 3; 5 grayscale stills per shot)`,
+      `Retained shot captures: ${(oi.watcher?.retainedCaptures || []).length}`,
+      `Retained capture records: ${JSON.stringify(oi.watcher?.retainedCaptures || [])}`,
+      `Retained still shots: ${stillShots.length} (up to 3; up to 5 color stills per shot)`,
       `Still images included: ${stillShots.reduce((n, shot) => n + shot.stills.length, 0)}`,
-      `Swing events: ${(swing.events || []).length}`,
+      `Swing candidates detected: ${(swing.candidates || []).length}`,
+      `Swing events accepted/rejected: ${(swing.events || []).length}`,
       `Pose stats: ${JSON.stringify(diagnostics.pose || {})}`,
       `Camera stats: ${JSON.stringify(diagnostics.camera || {})}`,
       `Disc watcher: ${JSON.stringify(oi.watcher || {})}`,
       `Post-processing: ${JSON.stringify(oi.watcher?.capture || null)}`,
+      `Lifecycle events: ${(diagnostics.lifecycle || oi.lifecycle || []).length}`,
+      `Color stills: ${stillShots.reduce((n, shot) => n + shot.stills.length, 0)}`,
       '',
       'Frame coverage: each replay includes the retained analyzed frames from 2 seconds before release through the evaluation horizon (currently 4.5 seconds after release).',
       'The JSON contains full per-throw replay objects, frame/blob data, release snapshots, verdict evidence, config, and current diagnostics.',
@@ -163,14 +183,23 @@ export function createOutcomeDebug(root, {
       { name: 'report.json', data: JSON.stringify(report, null, 2) },
       { name: 'session-summary.txt', data: summary },
       { name: 'swing-log.jsonl', data: swingText },
+      { name: 'swing-candidate-log.jsonl', data: candidateText },
       { name: 'verdict-log.jsonl', data: verdictText },
       { name: 'frame-data.csv', data: frameCsv },
       { name: 'chain-audio-log.json', data: JSON.stringify(chainsNow, null, 2) },
-      { name: 'stills/README.txt', data: 'Captured grayscale corridor stills from the last three completed throws. Each shot includes five evenly spaced frames across its 1.5-second capture. Filenames include throw ID and capture-frame order.' },
+      { name: 'lifecycle.jsonl', data: (diagnostics.lifecycle || oi.lifecycle || []).map((e) => JSON.stringify(e)).join('\n') || 'no lifecycle events recorded' },
+      { name: 'stills/README.txt', data: stillShots.length
+        ? 'Captured color corridor stills from the last three completed throws. Up to five distinct frames are sampled across each 1.5-second capture. Images are half-resolution RGB to preserve visible disc color while limiting memory use.'
+        : `No still images were retained. Accepted swings: ${(swing.events || []).filter((e) => e.ok).length}; outcome starts accepted: ${(oi.lifecycle || []).filter((e) => e.type === 'outcome_start_accepted').length}; lifecycle: ${(oi.lifecycle || []).map((e) => `${e.type}:${e.reason || ''}`).join(', ') || 'no outcome lifecycle events'}.` },
     ];
     for (const shot of stillShots) {
+      zipFiles.push({
+        name: `stills/throw-${shot.shotId ?? 'unknown'}/metadata.json`,
+        data: JSON.stringify({ shotId: shot.shotId, savedAt: new Date(shot.savedAt).toISOString(), roi: shot.roi || null, capture: shot.stats || null,
+          stills: shot.stills.map((still) => ({ index: still.index, label: still.label, t: still.t, width: still.width, height: still.height })) }, null, 2),
+      });
       for (const still of shot.stills) {
-        const jpg = await grayStillToJpeg(still);
+        const jpg = await rgbStillToJpeg(still);
         zipFiles.push({ name: `stills/throw-${shot.shotId ?? 'unknown'}/${still.label}.jpg`, data: jpg });
       }
     }

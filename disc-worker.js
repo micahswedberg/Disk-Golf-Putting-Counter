@@ -21,42 +21,87 @@ let originShift = 0; // worker clock -> page clock (both are performance.now() b
 let canvas = null;
 let g = null;
 let capture = null;
+let retainedCaptures = []; // bounded to the last three complete frame bursts
+
+function rgbHalf(px, w, h) {
+  const cw = Math.max(1, Math.floor(w / 2));
+  const ch = Math.max(1, Math.floor(h / 2));
+  const rgb = new Uint8Array(cw * ch * 3);
+  for (let y = 0, o = 0; y < ch; y += 1) {
+    for (let x = 0; x < cw; x += 1, o += 3) {
+      const i = ((y * 2) * w + x * 2) * 4;
+      rgb[o] = px[i]; rgb[o + 1] = px[i + 1]; rgb[o + 2] = px[i + 2];
+    }
+  }
+  return rgb;
+}
 
 let n = 0; let fpsT = 0; let fps = 0; let msAvg = 0; let lastW = 0; let lastH = 0;
 
 function handle(frame) {
-  if (!roi) return;
   const t0 = performance.now();
+  const frameT = t0 + originShift;
+  const capturing = !!capture && frameT >= capture.startT && frameT <= capture.endT;
+  const frameRoi = capturing || (capture && frameT > capture.endT) ? capture.roi : roi;
+  if (!frameRoi) return;
   const vw = frame.displayWidth;
   const vh = frame.displayHeight;
-  const z = analysisSize(vw, vh, roi, C);
+  const z = analysisSize(vw, vh, frameRoi, C);
   if (!canvas || canvas.width !== z.w || canvas.height !== z.h) {
     canvas = new OffscreenCanvas(z.w, z.h);
     g = canvas.getContext('2d', { willReadFrequently: true });
   }
   g.drawImage(frame, z.sx, z.sy, z.sw, z.sh, 0, 0, z.w, z.h);
   const px = g.getImageData(0, 0, z.w, z.h).data;
-  const frameT = t0 + originShift;
-  if (capture && frameT >= capture.startT) {
-    if (frameT <= capture.endT) {
-      const luma = new Uint8Array(z.w * z.h);
-      for (let i = 0, j = 0; i < luma.length; i += 1, j += 4) luma[i] = (77 * px[j] + 150 * px[j + 1] + 29 * px[j + 2]) >> 8;
-      if (!capture.w) { capture.w = z.w; capture.h = z.h; capture.roi = { ...roi }; }
-      capture.frames.push({ t: frameT, luma });
-      return;
-    }
+  if (capturing) {
+    const luma = new Uint8Array(z.w * z.h);
+    for (let i = 0, j = 0; i < luma.length; i += 1, j += 4) luma[i] = (77 * px[j] + 150 * px[j + 1] + 29 * px[j + 2]) >> 8;
+    if (!capture.w) { capture.w = z.w; capture.h = z.h; }
+    if (capture.frames.length === 0) postMessage({ type: 'captureFirstFrame', shotId: capture.shotId, t: frameT });
+    capture.frames.push({ t: frameT, luma, rgb: rgbHalf(px, z.w, z.h) });
+    return;
+  }
+  if (capture && frameT > capture.endT) {
     const c = capture; capture = null;
+    postMessage({ type: 'captureProcessingStarted', shotId: c.shotId, frameCount: c.frames.length });
     const started = performance.now();
     const result = analyzeCapturedFrames(c.frames, c.w, c.h, c.roi, c.player, C);
     result.stats.processMs = performance.now() - started;
     analyzer.reset();
-    const stills = selectCaptureStills(c.frames, 5).map((still) => ({ index: still.index, label: still.label, t: still.t, luma: still.luma }));
-    postMessage({ type: 'captureResult', shotId: c.shotId, width: c.w, height: c.h, stills, frames: result.frames, stats: result.stats });
+    const retained = {
+      shotId: c.shotId, width: c.w, height: c.h, roi: c.roi, player: c.player,
+      stats: result.stats, frames: c.frames,
+    };
+    retainedCaptures.push(retained);
+    if (retainedCaptures.length > 3) retainedCaptures.shift();
+    const stills = selectCaptureStills(c.frames, 5).filter((still) => still.rgb).map((still) => ({
+      index: still.index, label: still.label, t: still.t,
+      width: Math.max(1, Math.floor(c.w / 2)), height: Math.max(1, Math.floor(c.h / 2)),
+      rgb: new Uint8Array(still.rgb),
+    }));
+    const transfer = stills.map((still) => still.rgb.buffer);
+    const retainedSummary = retainedCaptures.map((shot) => ({
+      shotId: shot.shotId, frameCount: shot.frames.length, width: shot.width, height: shot.height,
+      captureMs: shot.stats.captureMs || 0, bytesRetained: shot.stats.bytesRetained || 0,
+    }));
+    postMessage({ type: 'captureResult', shotId: c.shotId, width: c.w, height: c.h, roi: c.roi, stills, frames: result.frames, stats: result.stats, retainedCaptures: retainedSummary }, transfer);
   }
-  const f = analyzer.run(px, z.w, z.h, roi, player, frameT);
+  // The live ROI may have been cleared when the round transitioned to POST_ROUND.
+  // The shot capture above owns its frozen ROI; normal analysis resumes only with a live ROI.
+  if (!roi) return;
+  const liveZ = frameRoi === roi ? z : analysisSize(vw, vh, roi, C);
+  if (frameRoi !== roi) {
+    if (!canvas || canvas.width !== liveZ.w || canvas.height !== liveZ.h) {
+      canvas = new OffscreenCanvas(liveZ.w, liveZ.h);
+      g = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    g.drawImage(frame, liveZ.sx, liveZ.sy, liveZ.sw, liveZ.sh, 0, 0, liveZ.w, liveZ.h);
+  }
+  const livePx = frameRoi === roi ? px : g.getImageData(0, 0, liveZ.w, liveZ.h).data;
+  const f = analyzer.run(livePx, liveZ.w, liveZ.h, roi, player, frameT);
   const ms = performance.now() - t0;
   msAvg = msAvg ? 0.9 * msAvg + 0.1 * ms : ms;
-  lastW = z.w; lastH = z.h;
+  lastW = liveZ.w; lastH = liveZ.h;
   f.ms = ms;
   postMessage({ type: 'frame', f });
   n += 1;
@@ -95,10 +140,13 @@ self.onmessage = (e) => {
   } else if (m.type === 'player') {
     player = m.player;
   } else if (m.type === 'capture') {
-    capture = { startT: m.startT, endT: m.endT, shotId: m.shotId ?? null, frames: [], w: 0, h: 0, roi: roi ? { ...roi } : null, player: player ? { ...player } : null };
+    capture = { startT: m.startT, endT: m.endT, shotId: m.shotId ?? null, frames: [], w: 0, h: 0, roi: m.roi ? { ...m.roi } : (roi ? { ...roi } : null), player: m.player ? { ...m.player } : (player ? { ...player } : null) };
   } else if (m.type === 'reset') {
     capture = null;
     analyzer.reset();
+  } else if (m.type === 'clearRetained') {
+    retainedCaptures = [];
+    postMessage({ type: 'retainedCapturesCleared' });
   } else if (m.type === 'stop') {
     stopped = true;
   }
