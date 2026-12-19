@@ -103,29 +103,29 @@ export const CONFIG = {
   // they do not depend on how far the player stands from the phone. These are first guesses:
   // tune them with the motion trace in ?debug=1.
   THROW: {
-    VIS_MIN: 0.20, // permissive test: accept less-certain wrist landmarks
-    BODY_VIS_MIN: 0.18, // permissive test: accept less-certain body landmarks
-    VEL_WINDOW_MS: 100, // shorter window responds to slower/shorter releases
-    VEL_MIN_SPAN_MS: 40, // allow a usable velocity from fewer pose intervals
-    SPEED_START: 0.55, // permissive test threshold
-    SPEED_END: 0.25, // permissive test threshold
-    SPEED_MIN: 0.8, // permissive test threshold
-    SWING_MIN_MS: 40, // allow shorter releases
-    SWING_MAX_MS: 1000, // allow slower follow-throughs
-    GAP_MS: 400, // tolerate brief wrist tracking dropouts
+    VIS_MIN: 0.35, // wrist landmark visibility needed to use a sample
+    BODY_VIS_MIN: 0.3, // shoulder / hip / nose visibility needed for the body gates
+    VEL_WINDOW_MS: 120, // wrist speed is measured over about this long
+    VEL_MIN_SPAN_MS: 50, // ...but never over less than this
+    SPEED_START: 1.0, // forward wrist speed that opens a swing
+    SPEED_END: 0.5, // below this the swing is over (the follow-through has begun)
+    SPEED_MIN: 1.8, // peak forward speed a real putt must reach (a slow reach stays below)
+    SWING_MIN_MS: 70, // swings shorter than this are pose jitter
+    SWING_MAX_MS: 700, // swings longer than this are not a putt
+    GAP_MS: 250, // wrist unseen this long aborts an open swing
     BACK_WINDOW_MS: 500, // look back this far for the backswing position
-    EXT_GAIN_MIN: 0.025, // permissive test threshold
-    EXT_MIN: 0.025, // permissive test threshold
-    FWD_SHARE_MIN: 0.15, // allow diagonal and less level releases
+    EXT_GAIN_MIN: 0.12, // wrist must move this far forward of the shoulder during the swing
+    EXT_MIN: 0.10, // ...and end at least this far forward of the shoulder
+    FWD_SHARE_MIN: 0.6, // forward part of the wrist path (1 = level, 0 = straight down or up)
 
     // Gates read at the moment of peak speed. Any failure rejects the swing.
-    MAX_TILT_DEG: 80, // permissive test: only reject extreme bends
-    MIN_HEAD_RATIO: -0.20, // permissive test: do not reject modest head dips
-    MIN_WRIST_RISE: -0.75, // allow low/sidearm releases
+    MAX_TILT_DEG: 45, // shoulder-mid to hip-mid tilt; real putts read 25-37, bends to the bag 53-90
+    MIN_HEAD_RATIO: 0.12, // (nose above shoulders) / torso height; a dropped head means bending
+    MIN_WRIST_RISE: -0.15, // wrist height above the hips, in torso heights; the bag is below it
     HIP_WINDOW_MS: 600,
-    HIP_MAX_MOVE: 1.75, // permissive test: allow substantial body movement
-    ANCHOR_MAX_FT: 5, // permissive test: allow a wider stance/anchor estimate
-    MIN_GAP_MS: 800, // permissive test: allow quicker successive throws
+    HIP_MAX_MOVE: 0.75, // hip travel (body heights) in the window; real putts read 0.1-0.5, bends 1.0-2.9
+    ANCHOR_MAX_FT: 3, // feet must be this close to the throwing spot
+    MIN_GAP_MS: 1500, // no second throw this soon after one
 
     BUF_MS: 1200, // wrist sample history kept
     TRACE_MS: 8000, // debug motion trace length
@@ -221,6 +221,7 @@ export const CONFIG = {
     WARMUP_FRAMES: 8, // frames after (re)start before blobs are trusted
     NOISE_FG_FRAC: 0.02, // more foreground than this in the corridor = the picture is too busy to judge
     FRAME_BUF_MS: 7000,
+    CAPTURE_MS: 1500, // capture a short burst after release, then analyze its pixels offline
     // Corridor (fractions of the frame): from the thrower to past the basket, around the cage
     ROI_UP_H: 3.0, // cage heights above the cage top
     ROI_DOWN_H: 3.5, // cage heights below the cage bottom (the ground at the pole)

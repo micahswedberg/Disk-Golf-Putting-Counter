@@ -113,7 +113,7 @@ export function createOutcomeDebug(root, {
       audio: chainsNow,
       replayCount: replays.length,
       replays,
-      frameDataNote: 'Every analyzed disc-worker/main-thread frame retained by the replay buffer for each saved throw (release -2s through evaluation horizon). Each frame includes timestamp, blobs, foreground ratio, dropped-frame count, warmup state, and player mask.',
+      frameDataNote: 'Pre-throw analyzed frames plus the 1.5-second post-release corridor burst, captured as grayscale pixels and analyzed after capture. Replay processing metadata includes captured frame count, capture duration, processing duration, and processing rate.',
     };
     const swingText = (swing.events || []).map((e) => JSON.stringify(e)).join('\n') || 'no swing events';
     const verdictText = verdicts.map((v) => JSON.stringify(v)).join('\n') || 'no verdicts';
@@ -132,6 +132,7 @@ export function createOutcomeDebug(root, {
       `Pose stats: ${JSON.stringify(diagnostics.pose || {})}`,
       `Camera stats: ${JSON.stringify(diagnostics.camera || {})}`,
       `Disc watcher: ${JSON.stringify(oi.watcher || {})}`,
+      `Post-processing: ${JSON.stringify(oi.watcher?.capture || null)}`,
       '',
       'Frame coverage: each replay includes the retained analyzed frames from 2 seconds before release through the evaluation horizon (currently 4.5 seconds after release).',
       'The JSON contains full per-throw replay objects, frame/blob data, release snapshots, verdict evidence, config, and current diagnostics.',
@@ -343,6 +344,7 @@ export function createOutcomeDebug(root, {
       `disc: gate ${o.gate === null ? 'ok' : o.gate} \u00b7 watcher ${w.roi ? 'on' : 'idle'} (${w.mode}) ${f(w.fps, 0)} fps ${f(w.ms, 1)} ms`
         + ` \u00b7 fg ${f(w.fgOut * 100, 2)}% \u00b7 ${w.w}x${w.h}px \u00b7 blobs ${o.frame ? o.frame.blobs.length : 0}`
         + (o.frame && o.frame.dropped ? ` \u00b7 dropped ${o.frame.dropped}` : ''),
+      w.capture ? `post-process: ${w.capture.frameCount} frames ${f(w.capture.captureMs, 0)} ms captured \u00b7 ${f(w.capture.processMs, 1)} ms analysis \u00b7 ${f(w.capture.processingFps, 1)} fps` : 'post-process: waiting for next throw capture',
     ];
     for (const p of o.judge.pending) {
       const l = p.last;
@@ -353,7 +355,8 @@ export function createOutcomeDebug(root, {
     for (const v of o.judge.log.slice(-4).reverse()) {
       const e = v.ev || {};
       lines.push(`  #${v.id} ${v.result.toUpperCase()}${v.dir ? ` ${v.dir}` : ''} \u00b7 conf ${pct(v.conf)} \u00b7 ${v.reason}`
-        + ` \u00b7 ${f(v.distanceFt, 0)} ft \u00b7 after ${f(v.decidedAfterMs / 1000)} s`);
+        + ` \u00b7 ${f(v.distanceFt, 0)} ft \u00b7 after ${f(v.decidedAfterMs / 1000)} s`
+        + (v.processing ? ` \u00b7 pixels ${v.processing.frameCount} \u00b7 process ${f(v.processing.processMs, 1)} ms` : ' \u00b7 no capture stats'));
       lines.push(`     ${e.trk ? `trk ${e.trk.n} pts rms ${f(e.trk.rms, 2)} dens ${pct(e.trk.density)} \u00b7 ` : ''}`
         + `${e.chain ? `chain ${f(e.chain.dtMs, 0)} ms rise ${f(e.chain.riseDb, 0)} dB \u00b7 ` : ''}`
         + `${e.rest ? `rest u ${f(e.rest.u)} v ${f(e.rest.v)} x${e.rest.count} \u00b7 ` : ''}`

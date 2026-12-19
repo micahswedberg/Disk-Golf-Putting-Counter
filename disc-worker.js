@@ -10,7 +10,7 @@
 // Messages out: { type: 'frame', f } | { type: 'info', info } | { type: 'error', message }
 
 import { CONFIG } from './config.js';
-import { analysisSize, createFrameAnalyzer } from './outcome.js';
+import { analysisSize, createFrameAnalyzer, analyzeCapturedFrames } from './outcome.js';
 
 const C = CONFIG.OUTCOME;
 const analyzer = createFrameAnalyzer(C);
@@ -20,6 +20,7 @@ let stopped = false;
 let originShift = 0; // worker clock -> page clock (both are performance.now() based)
 let canvas = null;
 let g = null;
+let capture = null;
 
 let n = 0; let fpsT = 0; let fps = 0; let msAvg = 0; let lastW = 0; let lastH = 0;
 
@@ -35,7 +36,23 @@ function handle(frame) {
   }
   g.drawImage(frame, z.sx, z.sy, z.sw, z.sh, 0, 0, z.w, z.h);
   const px = g.getImageData(0, 0, z.w, z.h).data;
-  const f = analyzer.run(px, z.w, z.h, roi, player, t0 + originShift);
+  const frameT = t0 + originShift;
+  if (capture && frameT >= capture.startT) {
+    if (frameT <= capture.endT) {
+      const luma = new Uint8Array(z.w * z.h);
+      for (let i = 0, j = 0; i < luma.length; i += 1, j += 4) luma[i] = (77 * px[j] + 150 * px[j + 1] + 29 * px[j + 2]) >> 8;
+      if (!capture.w) { capture.w = z.w; capture.h = z.h; capture.roi = { ...roi }; }
+      capture.frames.push({ t: frameT, luma });
+      return;
+    }
+    const c = capture; capture = null;
+    const started = performance.now();
+    const result = analyzeCapturedFrames(c.frames, c.w, c.h, c.roi, c.player, C);
+    result.stats.processMs = performance.now() - started;
+    analyzer.reset();
+    postMessage({ type: 'captureResult', frames: result.frames, stats: result.stats });
+  }
+  const f = analyzer.run(px, z.w, z.h, roi, player, frameT);
   const ms = performance.now() - t0;
   msAvg = msAvg ? 0.9 * msAvg + 0.1 * ms : ms;
   lastW = z.w; lastH = z.h;
@@ -76,7 +93,10 @@ self.onmessage = (e) => {
     analyzer.reset();
   } else if (m.type === 'player') {
     player = m.player;
+  } else if (m.type === 'capture') {
+    capture = { startT: m.startT, endT: m.endT, frames: [], w: 0, h: 0, roi: roi ? { ...roi } : null, player: player ? { ...player } : null };
   } else if (m.type === 'reset') {
+    capture = null;
     analyzer.reset();
   } else if (m.type === 'stop') {
     stopped = true;

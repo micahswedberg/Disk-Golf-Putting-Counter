@@ -726,6 +726,62 @@ export function detectBlobs(luma, prev, bg, w, h, cfg = CONFIG.OUTCOME, playerPx
   return { blobs, fgOut: fgOut / n };
 }
 
+/**
+ * Re-process a short burst of captured grayscale corridor frames after capture completes.
+ * This deliberately separates capture from pixel analysis: the camera/worker can collect frames
+ * at source cadence, then spend CPU on temporal differencing without competing with pose inference.
+ */
+export function analyzeCapturedFrames(captured, w, h, roi, player, cfg = CONFIG.OUTCOME) {
+  const started = performance.now();
+  if (!captured || captured.length < 2 || !w || !h || !roi) {
+    return { frames: [], stats: { frameCount: captured?.length || 0, processMs: performance.now() - started, reason: 'insufficient captured frames' } };
+  }
+  const n = w * h;
+  const bg = new Float32Array(n);
+  const prev = new Uint8Array(n);
+  const first = captured[0].luma;
+  for (let i = 0; i < n; i += 1) bg[i] = first[i];
+  const rw = roi.x1 - roi.x0; const rh = roi.y1 - roi.y0;
+  const pp = player ? {
+    x0: ((player.x0 - roi.x0) / rw) * w,
+    x1: ((player.x1 - roi.x0) / rw) * w,
+    y0: ((player.y0 - roi.y0) / rh) * h,
+    y1: ((player.y1 - roi.y0) / rh) * h,
+  } : null;
+  const out = [];
+  let lastT = null;
+  for (let k = 0; k < captured.length; k += 1) {
+    const item = captured[k];
+    const dtS = lastT == null ? 1 / 30 : Math.max(0.001, (item.t - lastT) / 1000);
+    const alpha = 1 - Math.exp(-dtS / cfg.BG_TAU_S);
+    const res = detectBlobs(item.luma, k ? prev : null, bg, w, h, cfg, pp, alpha);
+    prev.set(item.luma);
+    out.push({
+      t: item.t,
+      blobs: res.blobs.map((b) => ({
+        x: roi.x0 + (b.x / w) * rw, y: roi.y0 + (b.y / h) * rh,
+        w: (b.w / w) * rw, h: (b.h / h) * rh,
+        area: b.area, move: b.move,
+      })),
+      fgOut: res.fgOut,
+      dropped: lastT == null ? 0 : Math.max(0, Math.round((item.t - lastT) / 33.3) - 1),
+      warm: k < cfg.WARMUP_FRAMES,
+      player: player ? { ...player } : null,
+      ms: 0,
+    });
+    lastT = item.t;
+  }
+  const processMs = performance.now() - started;
+  const captureMs = captured[captured.length - 1].t - captured[0].t;
+  const stats = {
+    frameCount: captured.length, captureMs, processMs,
+    processingFps: captureMs > 0 ? captured.length * 1000 / captureMs : 0,
+    width: w, height: h,
+  };
+  if (out.length) out[0].captureStats = stats;
+  return { frames: out, stats };
+}
+
 /** Pure. The corridor (raw-frame fractions) the disc can fly through: thrower to past the cage. */
 export function corridorRoi(scene, cfg = CONFIG.OUTCOME) {
   const b = scene.box;
@@ -845,9 +901,13 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
   let mode = 'idle';
   let workerInfo = { fps: 0, ms: 0, frames: 0, fgOut: 0, w: 0, h: 0 };
   let msAvg = 0; let fps = 0; let fpsN = 0; let fpsT = 0; let total = 0; let lastFg = 0; let cw = 0; let ch = 0;
+  let capture = null;
+  let captureStats = null;
 
   function reset() {
     analyzer.reset();
+    capture = null;
+    captureStats = null;
     if (worker) worker.postMessage({ type: 'reset' });
   }
 
@@ -866,6 +926,21 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     if (worker) worker.postMessage({ type: 'player', player: b });
   }
 
+  function lumaFromRgba(px, n) {
+    const luma = new Uint8Array(n);
+    for (let i = 0, j = 0; i < n; i += 1, j += 4) luma[i] = (77 * px[j] + 150 * px[j + 1] + 29 * px[j + 2]) >> 8;
+    return luma;
+  }
+
+  function finishLocalCapture() {
+    if (!capture) return;
+    const c = capture; capture = null;
+    const result = analyzeCapturedFrames(c.frames, c.w, c.h, c.roi, c.player, C);
+    captureStats = result.stats;
+    for (const f of result.frames) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
+    analyzer.reset();
+  }
+
   // ---- main-thread fallback -----------------------------------------------------------------
   function tick(now, meta) {
     if (!running || mode !== 'main') return;
@@ -877,7 +952,15 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     cw = z.w; ch = z.h;
     g.drawImage(video, z.sx, z.sy, z.sw, z.sh, 0, 0, z.w, z.h);
     const px = g.getImageData(0, 0, z.w, z.h).data;
-    const f = analyzer.run(px, z.w, z.h, roi, player, meta && meta.captureTime ? meta.captureTime : now);
+    const frameT = meta && meta.captureTime ? meta.captureTime : now;
+    if (capture && frameT >= capture.startT) {
+      if (frameT <= capture.endT) {
+        capture.frames.push({ t: frameT, luma: lumaFromRgba(px, z.w * z.h) });
+        return;
+      }
+      finishLocalCapture();
+    }
+    const f = analyzer.run(px, z.w, z.h, roi, player, frameT);
     lastFg = f.fgOut;
     const ms = performance.now() - t0;
     msAvg = msAvg ? 0.9 * msAvg + 0.1 * ms : ms;
@@ -904,7 +987,11 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
       worker = new Worker(new URL('./disc-worker.js', import.meta.url), { type: 'module' });
       worker.onmessage = (e) => {
         const m = e.data;
-        if (m.type === 'frame') { total += 1; lastFg = m.f.fgOut; if (onFrame) onFrame(m.f); } else if (m.type === 'info') workerInfo = m.info;
+        if (m.type === 'frame') { total += 1; lastFg = m.f.fgOut; if (onFrame) onFrame(m.f); }
+        else if (m.type === 'captureResult') {
+          captureStats = m.stats;
+          for (const f of m.frames || []) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
+        } else if (m.type === 'info') workerInfo = m.info;
         else if (m.type === 'error') { console.warn('disc worker:', m.message); fallBack(); }
       };
       worker.onerror = (e) => { console.warn('disc worker failed', e.message); fallBack(); };
@@ -933,6 +1020,7 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     },
     stop() {
       running = false;
+      capture = null;
       if (worker) { worker.postMessage({ type: 'stop' }); worker.terminate(); worker = null; }
       if (rvfc) { try { video.cancelVideoFrameCallback(handle); } catch (_) { /* ignore */ } } else clearInterval(handle);
       handle = 0; mode = 'idle';
@@ -940,12 +1028,21 @@ export function createDiscWatcher({ video, track = null, onFrame } = {}) {
     setRoi,
     setPlayer,
     reset,
+    captureAfterRelease(startT, durationMs = 1500) {
+      if (!roi) return;
+      captureStats = null;
+      if (worker) worker.postMessage({ type: 'capture', startT, endT: startT + durationMs });
+      else {
+        const z = video && video.videoWidth ? analysisSize(video.videoWidth, video.videoHeight, roi, C) : null;
+        if (z) capture = { startT, endT: startT + durationMs, frames: [], w: z.w, h: z.h, roi: { ...roi }, player: player ? { ...player } : null };
+      }
+    },
     getInfo: () => (mode === 'worker'
       ? {
-        running, mode, roi: roi ? { ...roi } : null, w: workerInfo.w, h: workerInfo.h, ms: workerInfo.ms, fps: workerInfo.fps, frames: total, fgOut: lastFg,
+        running, mode, roi: roi ? { ...roi } : null, w: workerInfo.w, h: workerInfo.h, ms: workerInfo.ms, fps: workerInfo.fps, frames: total, fgOut: lastFg, capture: captureStats,
       }
       : {
-        running, mode, roi: roi ? { ...roi } : null, w: cw, h: ch, ms: msAvg, fps, frames: total, fgOut: lastFg,
+        running, mode, roi: roi ? { ...roi } : null, w: cw, h: ch, ms: msAvg, fps, frames: total, fgOut: lastFg, capture: captureStats,
       }),
   };
 }
@@ -1484,6 +1581,7 @@ export function createOutcomeJudge({ onVerdict } = {}) {
       verdict: { result: v.result, dir: v.missDirection, reason: v.reason, conf: v.conf, decidedAt: v.decidedAt },
       chains: chains.filter((e) => e.t >= t - 1000 && e.t <= t + C.HORIZON_MS + 1000),
       chainsAll: chains.map((e) => ({ ...e })), // every chain event heard recently, to tell "no sound" from "sound not matched"
+      processing: p.processing || null,
       frames: frames.filter((f) => f.t >= t - 2000 && f.t <= t + C.HORIZON_MS).map((f) => ({
         t: r4(f.t), ms: r4(f.ms), fgOut: r4(f.fgOut), warm: f.warm, dropped: f.dropped, player: f.player,
         blobs: f.blobs.map((b) => ({ x: r4(b.x), y: r4(b.y), w: r4(b.w), h: r4(b.h), area: b.area, move: r4(b.move) })),
@@ -1504,7 +1602,7 @@ export function createOutcomeJudge({ onVerdict } = {}) {
     };
     log.push({
       id: v.id, t: p.thr.t, distanceFt: p.thr.distanceFt, result: v.result, dir: v.missDirection,
-      reason: v.reason, conf: v.conf, ev: v.ev, decidedAfterMs: now - p.thr.t,
+      reason: v.reason, conf: v.conf, ev: v.ev, processing: p.processing || null, decidedAfterMs: now - p.thr.t,
     });
     if (log.length > C.LOG_N) log.shift();
     replays.push(makeReplay(p, v));
@@ -1529,6 +1627,7 @@ export function createOutcomeJudge({ onVerdict } = {}) {
   return {
     release(thr, now = thr.t) { pending.push({ thr, last: null }); run(now, false); },
     addFrame(f, now = f.t) {
+      if (f.captureStats && pending.length) pending[0].processing = f.captureStats;
       frames.push(f);
       const cut = f.t - C.FRAME_BUF_MS;
       while (frames.length && frames[0].t < cut) frames.shift();
@@ -1653,7 +1752,9 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
       const t = {
         ...thr, id: seq, scene, gate, snapshot: C.SNAPSHOT_W ? grabSnapshot() : null,
       };
-      judge.release(t, performance.now());
+      const releasedAt = performance.now();
+      judge.release(t, releasedAt);
+      watcher.captureAfterRelease(t.t, C.CAPTURE_MS || 1500);
     },
     chain(ev) { judge.addChain(ev, performance.now()); },
     flush() { judge.flush(performance.now()); },
