@@ -307,6 +307,8 @@ export const CONFIG = {
     POST_FLASH_HOLD_MS: 1000, // after a make/miss verdict the round end waits this long so it can be seen
     LOG_N: 12, // verdicts kept for the debug read-out
     REPLAY_N: 12, // recent throws with full analyzed frame data for the debug report
+    PRE_ROLL_MS: 400, // retain a short lead-in before the detected release
+    SHOT_MAX_WAIT_MS: 10000, // safety release if a capture callback or verdict stalls
     SNAPSHOT_W: 960, // width of the JPEG grabbed at each release for that file (0 = off)
   },
 

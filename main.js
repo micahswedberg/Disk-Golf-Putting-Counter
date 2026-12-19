@@ -28,6 +28,7 @@ let processingOverlay = null;
 let throwAwaitingVerdict = false;
 let shotSequence = 0;
 let activeShotId = null;
+let shotWatchdog = 0;
 const appLifecycle = [];
 function logLifecycle(type, shotId, detail = {}) {
   appLifecycle.push({ type, shotId: shotId ?? null, t: performance.now(), wallTime: Date.now(), ...detail });
@@ -137,6 +138,19 @@ const detector = createThrowDetector({
     if (activeShotId !== attemptedShotId) return;
     setProcessing(true);
     logLifecycle('processing_ui_shown', attemptedShotId);
+    clearTimeout(shotWatchdog);
+    shotWatchdog = setTimeout(() => {
+      if (activeShotId !== attemptedShotId) return;
+      logLifecycle('shot_watchdog_fired', attemptedShotId, { maxWaitMs: CONFIG.OUTCOME.SHOT_MAX_WAIT_MS || 10000 });
+      outcome.flush();
+      if (activeShotId === attemptedShotId) {
+        // The judge should resolve forced flushes; this is a final UI safety net.
+        throwAwaitingVerdict = false;
+        activeShotId = null;
+        setProcessing(false);
+        logLifecycle('processing_ui_hidden_watchdog', attemptedShotId);
+      }
+    }, CONFIG.OUTCOME.SHOT_MAX_WAIT_MS || 10000);
     // Start capture before pausing pose inference; the independent disc worker remains active.
     pose.pauseFor(1500, () => detector.clearMotion());
   },
@@ -172,6 +186,7 @@ function onVerdict(v) {
   logLifecycle('verdict_received_by_ui', v.id, { result: v.result, reason: v.reason || null });
   throwAwaitingVerdict = false;
   activeShotId = null;
+  clearTimeout(shotWatchdog);
   setProcessing(false);
   if (DEBUG) console.info('verdict', v.result, v.missDirection, v.reason, v.conf.toFixed(2), v.ev);
   dispatch({
@@ -391,6 +406,7 @@ async function startSession({ heightIn } = {}) {
   shotSequence = 0;
   activeShotId = null;
   throwAwaitingVerdict = false;
+  clearTimeout(shotWatchdog);
   setProcessing(false);
   clearRoundEndHold();
   tracker.setHeightIn(heightIn || CONFIG.HEIGHT_DEFAULT_IN);
@@ -440,6 +456,7 @@ async function stopSession() {
   shotSequence = 0;
   activeShotId = null;
   throwAwaitingVerdict = false;
+  clearTimeout(shotWatchdog);
   setProcessing(false);
   clearRoundEndHold();
   mark.cancel();

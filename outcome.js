@@ -1052,7 +1052,8 @@ export function createDiscWatcher({ video, track = null, onFrame, onLifecycle = 
     if (recentCaptures.length > 3) recentCaptures.shift();
     rememberStills(c.shotId, c.frames, c.w, c.h, captureStats, c.roi);
     for (const f of result.frames) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
-    if (!result.frames.length && onFrame) onFrame({ t: c.endT, blobs: [], colorBlobs: [], fgOut: 0, dropped: 0, warm: true, player: c.player, captureStats });
+    if (!result.frames.length && onFrame) onFrame({ t: c.endT, blobs: [], colorBlobs: [], fgOut: 0, dropped: 0, warm: true, player: c.player });
+    onCaptureCompleted(c.shotId, captureStats);
     analyzer.reset();
   }
 
@@ -1117,7 +1118,6 @@ export function createDiscWatcher({ video, track = null, onFrame, onLifecycle = 
           onLifecycle('capture_result_received', m.shotId, { frameCount: m.stats?.frameCount || 0, colorFrames: m.stats?.colorFrames || 0 });
           onLifecycle('capture_completed', m.shotId, { ...(m.stats || {}) });
           onLifecycle('post_processing_completed', m.shotId, { processMs: m.stats?.processMs || null });
-          onCaptureCompleted(m.shotId);
           if (workerCaptureSpec?.shotId === m.shotId) workerCaptureSpec = null;
           workerCaptureSummary = m.retainedCaptures || workerCaptureSummary;
           if (m.stills?.length) {
@@ -1125,7 +1125,7 @@ export function createDiscWatcher({ video, track = null, onFrame, onLifecycle = 
             if (recentStills.length > 3) recentStills.shift();
           }
           for (const f of m.frames || []) { total += 1; lastFg = f.fgOut; if (onFrame) onFrame(f); }
-          if (!(m.frames || []).length && onFrame) onFrame({ t: performance.now(), blobs: [], colorBlobs: [], fgOut: 0, dropped: 0, warm: true, player: null, captureStats: m.stats || {} });
+          onCaptureCompleted(m.shotId, m.stats || null);
         } else if (m.type === 'retainedCapturesCleared') workerCaptureSummary = [];
         else if (m.type === 'info') workerInfo = m.info;
         else if (m.type === 'error') { console.warn('disc worker:', m.message); fallBack(); }
@@ -1874,16 +1874,15 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
   let watcher = idleWatcher;
   const onFrame = (f) => {
     lastFrame = f;
-    if (f.captureStats && activeCaptureShotId) {
-      if (f.captureStats.firstFrameT != null) logLifecycle('first_frame_received', activeCaptureShotId, { frameT: f.captureStats.firstFrameT });
-      logLifecycle('post_processing_started', activeCaptureShotId, { frameCount: f.captureStats.frameCount || 0 });
-      logLifecycle('capture_completed', activeCaptureShotId, { ...f.captureStats });
-      logLifecycle('post_processing_completed', activeCaptureShotId, { processMs: f.captureStats.processMs || null });
-      const completedShotId = activeCaptureShotId;
-      activeCaptureShotId = null;
-      judge.markCaptureComplete(completedShotId, f.captureStats);
-    }
     judge.addFrame(f, performance.now());
+  };
+  const onCaptureCompleted = (shotId, stats = null) => {
+    if (activeCaptureShotId !== shotId) return;
+    logLifecycle('capture_completed', shotId, { ...(stats || {}) });
+    logLifecycle('post_processing_completed', shotId, { processMs: stats?.processMs || null });
+    logLifecycle('judge_capture_completed', shotId, { frameCount: stats?.frameCount || 0 });
+    activeCaptureShotId = null;
+    judge.markCaptureComplete(shotId, stats);
   };
   let scene = null;
   let gate = 'idle';
@@ -1920,7 +1919,7 @@ export function createOutcomeTracker({ video, onVerdict } = {}) {
       watcher.stop();
       watcher = createDiscWatcher({
         video, track, onFrame, onLifecycle: logLifecycle,
-        onCaptureCompleted: (shotId) => { if (activeCaptureShotId === shotId) activeCaptureShotId = null; },
+        onCaptureCompleted,
       });
       watcher.start();
       clearInterval(timer);
